@@ -807,8 +807,19 @@ async function webOpen(serial) {
     if (T.AdbDaemonWebUsbDevice && e instanceof T.AdbDaemonWebUsbDevice.DeviceBusyError) throw new Error('Điện thoại đang bị phần mềm khác chiếm (adb, Cài Máy Nhanh bản máy tính, 3uTools, Mi Assistant…). Tắt chúng đi, rút cáp cắm lại.');
     throw e;
   }
-  log('Nhìn điện thoại: nếu hiện bảng "Cho phép gỡ lỗi USB?" thì tick "Luôn cho phép" rồi bấm Cho phép.', 'w');
-  const transport = await T.AdbDaemonTransport.authenticate({ serial: dev.serial, connection, credentialStore: WU.cred });
+  log('Nhìn điện thoại khách: bảng "Cho phép gỡ lỗi USB?" (tin tưởng máy này) sẽ hiện — tick "Luôn cho phép" rồi bấm Cho phép.', 'w');
+  box('noSupport', '', '');
+  $('noSupport').hidden = false; $('noSupport').className = 'warn';
+  $('noSupport').textContent = '⏳ Đang chờ điện thoại khách bấm "Cho phép gỡ lỗi USB"… Mở khóa màn hình điện thoại khách để thấy bảng.';
+  let waited = 0;
+  const nag = setInterval(() => {
+    waited += 15;
+    if (waited === 15) log('Chưa thấy bảng cho phép? Mở khóa màn hình điện thoại khách, kéo thanh thông báo xuống xem có bảng ẩn ở đó không.', 'w');
+    if (waited === 30) log('Vẫn chưa hiện: trên điện thoại khách vào Tùy chọn nhà phát triển › "Thu hồi ủy quyền gỡ lỗi USB", tắt rồi bật lại "Gỡ lỗi USB", đổi chế độ USB sang "Truyền tệp", rồi rút cáp cắm lại và bấm Bắt đầu cài máy lần nữa.', 'e');
+  }, 15000);
+  let transport;
+  try { transport = await T.AdbDaemonTransport.authenticate({ serial: dev.serial, connection, credentialStore: WU.cred }); }
+  finally { clearInterval(nag); $('noSupport').hidden = true; $('noSupport').className = 'bad'; }
   const adb = new T.Adb(transport);
   WU.adb = adb; WU.serial = serial;
   let gone; const disconnected = new Promise(r => { gone = r; });
