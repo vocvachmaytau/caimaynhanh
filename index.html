@@ -769,65 +769,172 @@ async function push(blob, path) {
   if (r.code !== 0) throw new Error('Chép file sang điện thoại lỗi: ' + String(r.out || r.error).trim().split('\n').pop());
 }
 /* ------------------------- WEBUSB (bản web) ------------------------- */
-const WU = { T: null, mgr: null, cred: null, adb: null, serial: null };
-async function tango() {
-  if (WU.T) return WU.T;
-  const V = '2';
-  const [adb, usb, cred] = await Promise.all([
-    import(`https://esm.sh/@yume-chan/adb@${V}`),
-    import(`https://esm.sh/@yume-chan/adb-daemon-webusb@${V}`),
-    import(`https://esm.sh/@yume-chan/adb-credential-web@${V}`),
-  ]);
-  WU.T = { ...adb, ...usb };
-  WU.mgr = usb.AdbDaemonWebUsbDeviceManager.BROWSER;
-  const Cred = cred.default || cred.AdbWebCredentialStore;
-  WU.cred = new Cred('Cai May Nhanh');
-  if (!WU.mgr) throw new Error('Trình duyệt này không hỗ trợ cắm điện thoại qua cáp. Dùng Chrome hoặc Edge (máy tính hoặc Android).');
-  return WU.T;
-}
-async function webDevices() { await tango(); return (await WU.mgr.getDevices()).filter(d => d.serial); }
+/* ------- MiniADB: ADB qua WebUSB, tự viết, không cần thư viện ngoài ------- */
+const MiniADB = (() => {
+  const A = { CNXN: 0x4e584e43, AUTH: 0x48545541, OPEN: 0x4e45504f, OKAY: 0x59414b4f, CLSE: 0x45534c43, WRTE: 0x45545257 };
+  const te = new TextEncoder(), td = new TextDecoder();
+  const u8cat = (...a) => { const n = a.reduce((s, x) => s + x.length, 0), o = new Uint8Array(n); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+  const b64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+  const toBig = u => u.reduce((x, b) => (x << 8n) | BigInt(b), 0n);
+  const modpow = (b, e, m) => { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; e >>= 1n; b = b * b % m; } return r; };
+  // ---- khóa RSA của trình duyệt (lưu trong localStorage) ----
+  async function getKey() {
+    let jwk = null; try { jwk = JSON.parse(localStorage.getItem('cmn-adbkey') || 'null'); } catch {}
+    if (!jwk) {
+      const k = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' }, true, ['sign', 'verify']);
+      jwk = await crypto.subtle.exportKey('jwk', k.privateKey);
+      try { localStorage.setItem('cmn-adbkey', JSON.stringify(jwk)); } catch {}
+    }
+    return { n: toBig(b64u(jwk.n)), d: toBig(b64u(jwk.d)) };
+  }
+  function sign(key, token) { // PKCS#1 v1.5, token coi như bản băm SHA-1 (đúng kiểu adb)
+    const prefix = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14];
+    const em = new Uint8Array(256); em[0] = 0; em[1] = 1;
+    const tLen = prefix.length + token.length; em.fill(0xff, 2, 256 - tLen - 1); em[256 - tLen - 1] = 0;
+    em.set(prefix, 256 - tLen); em.set(token, 256 - token.length);
+    let s = modpow(toBig(em), key.d, key.n); const out = new Uint8Array(256);
+    for (let i = 255; i >= 0; i--) { out[i] = Number(s & 0xffn); s >>= 8n; } return out;
+  }
+  function pubKey(key, name) { // định dạng khóa công khai của Android
+    const buf = new DataView(new ArrayBuffer(524)); const W = 64, R32 = 1n << 32n;
+    const n0 = key.n % R32; let inv = 1n; for (let i = 0; i < 6; i++) inv = (((inv * (2n - n0 * inv)) % R32) + R32) % R32; // nghịch đảo mod 2^32
+    const n0inv = (R32 - inv) % R32; const rr = modpow(2n, 4096n, key.n);
+    buf.setUint32(0, W, true); buf.setUint32(4, Number(n0inv), true);
+    for (let i = 0; i < W; i++) { buf.setUint32(8 + i * 4, Number((key.n >> BigInt(32 * i)) & 0xffffffffn), true); buf.setUint32(8 + 256 + i * 4, Number((rr >> BigInt(32 * i)) & 0xffffffffn), true); }
+    buf.setUint32(520, 65537, true);
+    let s = ''; new Uint8Array(buf.buffer).forEach(b => s += String.fromCharCode(b));
+    return te.encode(btoa(s) + ' ' + name + '\0');
+  }
+  // ---- kết nối ----
+  async function connect(usbDev, onAuthWait) {
+    const d = usbDev; if (!d.opened) await d.open();
+    if (!d.configuration) await d.selectConfiguration(1);
+    const itf = d.configuration.interfaces.find(i => i.alternates.some(a => a.interfaceClass === 255 && a.interfaceSubclass === 66 && a.interfaceProtocol === 1));
+    if (!itf) throw new Error('Điện thoại chưa bật Gỡ lỗi USB.');
+    const alt = itf.alternates.find(a => a.interfaceClass === 255 && a.interfaceSubclass === 66);
+    try { await d.claimInterface(itf.interfaceNumber); } catch (e) { const er = new Error('busy: ' + e.message); er.busy = true; throw er; }
+    const inEp = alt.endpoints.find(e => e.direction === 'in'), outEp = alt.endpoints.find(e => e.direction === 'out');
+    let closed = false, maxData = 4096, nextId = 1; const streams = new Map(); let pending = null;
+    let lock = Promise.resolve();
+    function send(cmd, a0, a1, data) { const run = lock.then(() => rawSend(cmd, a0, a1, data)); lock = run.catch(() => {}); return run; } // không để 2 gói chen nhau
+    async function rawSend(cmd, a0, a1, data = new Uint8Array(0)) {
+      const h = new DataView(new ArrayBuffer(24)); let sum = 0; for (const b of data) sum = (sum + b) >>> 0;
+      [cmd, a0, a1, data.length, sum, (cmd ^ 0xffffffff) >>> 0].forEach((v, i) => h.setUint32(i * 4, v >>> 0, true));
+      await d.transferOut(outEp.endpointNumber, h.buffer);
+      if (data.length) await d.transferOut(outEp.endpointNumber, data);
+    }
+    async function recv() {
+      const r = await d.transferIn(inEp.endpointNumber, 24); const v = new DataView(r.data.buffer, r.data.byteOffset);
+      const p = { cmd: v.getUint32(0, true), a0: v.getUint32(4, true), a1: v.getUint32(8, true), len: v.getUint32(12, true), data: new Uint8Array(0) };
+      if (p.len) { const parts = []; let got = 0; while (got < p.len) { const x = await d.transferIn(inEp.endpointNumber, p.len - got); const u = new Uint8Array(x.data.buffer, x.data.byteOffset, x.data.byteLength); parts.push(u); got += u.length; } p.data = u8cat(...parts); }
+      return p;
+    }
+    // bắt tay + xác thực
+    const key = await getKey(); let triedSign = false;
+    await send(A.CNXN, 0x01000001, 1024 * 1024, te.encode('host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,abb_exec\0'));
+    while (true) {
+      const p = await recv();
+      if (p.cmd === A.CNXN) { maxData = Math.min(p.a1 || 4096, 256 * 1024); break; }
+      if (p.cmd === A.AUTH && p.a0 === 1) {
+        if (!triedSign) { triedSign = true; await send(A.AUTH, 2, 0, sign(key, p.data)); }
+        else { onAuthWait && onAuthWait(); await send(A.AUTH, 3, 0, pubKey(key, 'CaiMayNhanh@web')); }
+      }
+    }
+    // vòng đọc gói
+    let goneRes; const disconnected = new Promise(r => { goneRes = r; });
+    const finish = () => { if (closed) return; closed = true; for (const s of streams.values()) s.onclose(); goneRes(); };
+    (async () => {
+      try {
+        while (!closed) {
+          const p = await recv(); const s = streams.get(p.a1);
+          if (!s) { if (p.cmd === A.WRTE) await send(A.OKAY, p.a1, p.a0).catch(() => {}); continue; }
+          if (p.cmd === A.OKAY) { s.remote = p.a0; s.ready(); }
+          else if (p.cmd === A.WRTE) { s.ondata(p.data); await send(A.OKAY, p.a1, p.a0); }
+          else if (p.cmd === A.CLSE) { if (!s.remote) s.fail(); streams.delete(p.a1); s.onclose(); }
+        }
+      } catch { finish(); }
+    })();
+    const onUsbGone = e => { if (e.device === d) { navigator.usb.removeEventListener('disconnect', onUsbGone); finish(); } };
+    navigator.usb.addEventListener('disconnect', onUsbGone);
+    function open(service) {
+      return new Promise((res, rej) => {
+        const id = nextId++; let q = [], waiters = [], ok;
+        const okWait = () => new Promise(r => { ok = r; });
+        const s = { remote: 0, done: false, chunks: q,
+          ready() { if (ok) { const f = ok; ok = null; f(); } else if (!s.opened) { s.opened = true; res(api); } },
+          fail() { rej(new Error('Điện thoại từ chối: ' + service.split(':')[0])); },
+          ondata(u) { q.push(u); waiters.splice(0).forEach(f => f()); },
+          onclose() { s.done = true; waiters.splice(0).forEach(f => f()); } };
+        const api = {
+          async write(u) { for (let i = 0; i < u.length; i += maxData) { const w = okWait(); await send(A.WRTE, id, s.remote, u.subarray(i, i + maxData)); await w; } },
+          async read() { while (!q.length && !s.done) await new Promise(r => waiters.push(r)); return q.length ? q.shift() : null; },
+          async readAll() { const parts = []; let x; while ((x = await api.read())) parts.push(x); return u8cat(...parts); },
+          async close() { if (!s.done) { s.done = true; await send(A.CLSE, id, s.remote).catch(() => {}); } streams.delete(id); },
+        };
+        streams.set(id, s); send(A.OPEN, id, 0, te.encode(service + '\0')).catch(rej);
+      });
+    }
+    async function shell(cmd) { const st = await open('shell:' + cmd); return td.decode(await st.readAll()); }
+    async function push(blob, path, mode = 0o644) {
+      const st = await open('sync:');
+      const hdr = (id, n) => { const b = new DataView(new ArrayBuffer(8)); te.encodeInto(id, new Uint8Array(b.buffer)); b.setUint32(4, n, true); return new Uint8Array(b.buffer); };
+      const spec = te.encode(path + ',' + (0o100000 | mode));
+      await st.write(u8cat(hdr('SEND', spec.length), spec));
+      const CH = 64 * 1024; const reader = blob.stream().getReader(); let buf = new Uint8Array(0);
+      for (;;) {
+        const { value, done } = await reader.read(); if (value) buf = u8cat(buf, value);
+        while (buf.length >= CH || (done && buf.length)) { const c = buf.subarray(0, CH); await st.write(u8cat(hdr('DATA', c.length), c)); buf = buf.slice(c.length); }
+        if (done) break;
+      }
+      await st.write(hdr('DONE', Math.floor(Date.now() / 1000)));
+      let resp = new Uint8Array(0); while (resp.length < 8) { const x = await st.read(); if (!x) break; resp = u8cat(resp, x); }
+      const id = td.decode(resp.subarray(0, 4));
+      await st.write(hdr('QUIT', 0)).catch(() => {}); await st.close();
+      if (id !== 'OKAY') throw new Error('Chép file lỗi: ' + td.decode(resp.subarray(8)));
+    }
+    async function close() { finish(); try { await d.releaseInterface(itf.interfaceNumber); } catch {} try { await d.close(); } catch {} }
+    return { serial: d.serialNumber, shell, push, close, disconnected };
+  }
+  return { connect };
+})();
+
+const WU = { adb: null, serial: null };
+const ADB_FILTER = { classCode: 255, subclassCode: 66, protocolCode: 1 };
+const hasAdb = d => d.configuration ? d.configuration.interfaces.some(i => i.alternates.some(a => a.interfaceClass === 255 && a.interfaceSubclass === 66)) : true;
+async function tango() { if (!navigator.usb) throw new Error('Trình duyệt này không hỗ trợ cắm điện thoại qua cáp. Dùng Chrome hoặc Edge (máy tính hoặc Android).'); return true; }
+async function webDevices() { await tango(); return (await navigator.usb.getDevices()).filter(d => d.serialNumber && hasAdb(d)).map(d => ({ serial: d.serialNumber, raw: d, name: d.productName })); }
 async function webEnsureDevice() {
   if ((await webDevices()).length) return true;
-  try { const d = await WU.mgr.requestDevice(); return !!d; } catch (e) { log('Bấm nút "Bắt đầu cài máy" (hoặc "Kết nối") để chọn điện thoại trong bảng của Chrome.', 'w'); return false; }
+  try { await navigator.usb.requestDevice({ filters: [ADB_FILTER] }); return true; }
+  catch (e) { if (e.name !== 'NotFoundError') log('Bấm nút "Bắt đầu cài máy" (hoặc "Kết nối") để chọn điện thoại trong bảng của Chrome.', 'w'); return false; }
 }
-async function webShell(cmd) {
-  const sp = WU.adb.subprocess;
-  if (sp.noneProtocol && sp.noneProtocol.spawnWaitText) return String(await sp.noneProtocol.spawnWaitText(cmd));
-  if (sp.spawnAndWaitLegacy) { const r = await sp.spawnAndWaitLegacy(cmd); return typeof r === 'string' ? r : (r.stdout || '') + (r.stderr || ''); }
-  if (sp.noneProtocol && sp.noneProtocol.spawnWait) { const r = await sp.noneProtocol.spawnWait(cmd); return typeof r === 'string' ? r : new TextDecoder().decode(r); }
-  throw new Error('Không chạy được lệnh trên điện thoại (thư viện Tango đổi cách gọi).');
-}
+async function webShell(cmd) { return await WU.adb.shell(cmd); }
 async function webOpen(serial) {
-  const T = await tango();
   const dev = (await webDevices()).find(d => d.serial === serial);
   if (!dev) throw new Error('Không thấy điện thoại.');
-  let connection;
-  try { connection = await dev.connect(); }
+  const banner = on => {
+    $('noSupport').hidden = !on; $('noSupport').className = on ? 'warn' : 'bad';
+    if (on) $('noSupport').textContent = '⏳ Nhìn điện thoại khách: bấm "Cho phép" ở bảng "Cho phép gỡ lỗi USB?" (tick "Luôn cho phép"). Mở khóa màn hình nếu chưa thấy bảng.';
+  };
+  let waited = 0, nag = null;
+  const onAuthWait = () => {
+    banner(true);
+    log('Nhìn điện thoại khách: bảng "Cho phép gỡ lỗi USB?" — tick "Luôn cho phép" rồi bấm Cho phép.', 'w');
+    nag = setInterval(() => { waited += 20; if (waited === 40) log('Vẫn chưa thấy bảng? Mở khóa màn hình điện thoại khách. Không được thì Tùy chọn nhà phát triển › "Thu hồi ủy quyền gỡ lỗi USB", rút cáp cắm lại.', 'w'); }, 20000);
+  };
+  let adb;
+  try { adb = await MiniADB.connect(dev.raw, onAuthWait); }
   catch (e) {
-    if (T.AdbDaemonWebUsbDevice && e instanceof T.AdbDaemonWebUsbDevice.DeviceBusyError) throw new Error('Điện thoại đang bị phần mềm khác chiếm (adb, Cài Máy Nhanh bản máy tính, 3uTools, Mi Assistant…). Tắt chúng đi, rút cáp cắm lại.');
+    if (e.busy || /claim|busy|in use|Access denied/i.test(e.message)) throw new Error('Điện thoại đang bị phần mềm khác chiếm (adb.exe, Cài Máy Nhanh bản máy tính, tab Cài Máy Nhanh khác, 3uTools…). Tắt chúng đi (Task Manager › adb.exe), rút cáp cắm lại.');
     throw e;
-  }
-  log('Nhìn điện thoại khách: bảng "Cho phép gỡ lỗi USB?" (tin tưởng máy này) sẽ hiện — tick "Luôn cho phép" rồi bấm Cho phép.', 'w');
-  box('noSupport', '', '');
-  $('noSupport').hidden = false; $('noSupport').className = 'warn';
-  $('noSupport').textContent = '⏳ Đang chờ điện thoại khách bấm "Cho phép gỡ lỗi USB"… Mở khóa màn hình điện thoại khách để thấy bảng.';
-  let waited = 0;
-  const nag = setInterval(() => {
-    waited += 15;
-    if (waited === 15) log('Chưa thấy bảng cho phép? Mở khóa màn hình điện thoại khách, kéo thanh thông báo xuống xem có bảng ẩn ở đó không.', 'w');
-    if (waited === 30) log('Vẫn chưa hiện: trên điện thoại khách vào Tùy chọn nhà phát triển › "Thu hồi ủy quyền gỡ lỗi USB", tắt rồi bật lại "Gỡ lỗi USB", đổi chế độ USB sang "Truyền tệp", rồi rút cáp cắm lại và bấm Bắt đầu cài máy lần nữa.', 'e');
-  }, 15000);
-  let transport;
-  try { transport = await T.AdbDaemonTransport.authenticate({ serial: dev.serial, connection, credentialStore: WU.cred }); }
-  finally { clearInterval(nag); $('noSupport').hidden = true; $('noSupport').className = 'bad'; }
-  const adb = new T.Adb(transport);
+  } finally { clearInterval(nag); banner(false); }
   WU.adb = adb; WU.serial = serial;
   let gone; const disconnected = new Promise(r => { gone = r; });
-  Promise.resolve(adb.disconnected).then(() => { if (WU.adb === adb) { WU.adb = null; WU.serial = null; } gone(); }).catch(() => gone());
+  adb.disconnected.then(() => { if (WU.adb === adb) { WU.adb = null; WU.serial = null; } gone(); });
   return {
     serial, disconnected,
-    subprocess: { noneProtocol: { spawnWaitText: async cmd => (await webShell(cmd)).replace(/\r/g, '') } },
-    close: async () => { try { await adb.close(); } catch {} WU.adb = null; WU.serial = null; gone(); },
+    subprocess: { noneProtocol: { spawnWaitText: async cmd => (await adb.shell(cmd)).replace(/\r/g, '') } },
+    close: async () => { await adb.close(); WU.adb = null; WU.serial = null; gone(); },
   };
 }
 async function webApi(path, opts = {}) {
@@ -841,10 +948,8 @@ async function webApi(path, opts = {}) {
   }
   if (p === '/api/push') {
     if (!WU.adb) return { code: 1, out: 'Chưa kết nối' };
-    const sync = await WU.adb.sync();
-    try { await sync.write({ filename: q.get('path'), file: opts.body.stream() }); return { code: 0, out: '' }; }
+    try { await WU.adb.push(opts.body, q.get('path')); return { code: 0, out: '' }; }
     catch (e) { return { code: 1, out: String(e.message || e) }; }
-    finally { try { await sync.dispose(); } catch {} }
   }
   if (p === '/api/packs') return opts.method === 'POST' ? { error: 'Bản web dùng bộ xóa cố định, không sửa được.' } : FIXED_PACKS;
   if (p === '/api/packs-delete') return { error: 'Bản web dùng bộ xóa cố định.' };
@@ -2200,7 +2305,7 @@ if (WEB) {
   $$('[onclick="useLocalApks()"]').forEach(b => b.hidden = true);
   $$('.fname').forEach(e => e.textContent = 'Chưa chọn thư mục APK');
   IDB.get('dir').then(h => { if (h) { savedDir = h; $$('.fsub').forEach(e => e.textContent = 'Đã nhớ thư mục "' + h.name + '" — bấm nút để dùng lại.'); } });
-  tango().then(() => log('Đã sẵn sàng nối điện thoại qua cáp (WebUSB).')).catch(e => log('Không tải được thư viện nối điện thoại: ' + friendly(e) + '. Máy tính cần có mạng.', 'e'));
+  tango().then(() => log('Đã sẵn sàng nối điện thoại qua cáp (WebUSB).')).catch(e => log(friendly(e), 'e'));
   if (navigator.usb) navigator.usb.addEventListener('disconnect', () => { if (WU.adb && S.adb) { /* thư viện tự báo ngắt */ } });
 } else
 api('/api/devices').then(async () => { log('Đã nối với chương trình nền (adb của Google).'); await useLocalApks(); }).catch(e => log(e.message, 'e'));
