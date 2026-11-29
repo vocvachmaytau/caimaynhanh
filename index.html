@@ -834,7 +834,7 @@ const MiniADB = (() => {
     await send(A.CNXN, 0x01000001, 1024 * 1024, te.encode('host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,abb_exec\0'));
     while (true) {
       const p = await recv();
-      if (p.cmd === A.CNXN) { maxData = Math.min(p.a1 || 4096, 256 * 1024); break; }
+      if (p.cmd === A.CNXN) { maxData = Math.min(p.a1 || 4096, 1024 * 1024); break; }
       if (p.cmd === A.AUTH && p.a0 === 1) {
         if (!triedSign) { triedSign = true; await send(A.AUTH, 2, 0, sign(key, p.data)); }
         else { onAuthWait && onAuthWait(); await send(A.AUTH, 3, 0, pubKey(key, 'CaiMayNhanh@web')); }
@@ -880,11 +880,15 @@ const MiniADB = (() => {
       const hdr = (id, n) => { const b = new DataView(new ArrayBuffer(8)); te.encodeInto(id, new Uint8Array(b.buffer)); b.setUint32(4, n, true); return new Uint8Array(b.buffer); };
       const spec = te.encode(path + ',' + (0o100000 | mode));
       await st.write(u8cat(hdr('SEND', spec.length), spec));
-      const CH = 64 * 1024; const reader = blob.stream().getReader(); let buf = new Uint8Array(0);
-      for (;;) {
-        const { value, done } = await reader.read(); if (value) buf = u8cat(buf, value);
-        while (buf.length >= CH || (done && buf.length)) { const c = buf.subarray(0, CH); await st.write(u8cat(hdr('DATA', c.length), c)); buf = buf.slice(c.length); }
-        if (done) break;
+      // Gom nhiều khối DATA (64KB, giới hạn của giao thức sync) vào một gói USB lớn (tới maxData) → ít lần chờ OKAY hơn
+      const CH = 64 * 1024, PK = Math.max(CH + 8, Math.floor(maxData / (CH + 8)) * (CH + 8));
+      const total = blob.size; let off = 0;
+      while (off < total) {
+        const end = Math.min(total, off + Math.floor(PK / (CH + 8)) * CH);
+        const raw = new Uint8Array(await blob.slice(off, end).arrayBuffer());
+        const n = Math.ceil(raw.length / CH), out = new Uint8Array(raw.length + n * 8); let w = 0;
+        for (let i = 0; i < raw.length; i += CH) { const c = raw.subarray(i, i + CH); out.set(hdr('DATA', c.length), w); out.set(c, w + 8); w += 8 + c.length; }
+        await st.write(out); off = end;
       }
       await st.write(hdr('DONE', Math.floor(Date.now() / 1000)));
       let resp = new Uint8Array(0); while (resp.length < 8) { const x = await st.read(); if (!x) break; resp = u8cat(resp, x); }
@@ -1514,14 +1518,20 @@ const INSTALLER_PKG = /packageinstaller|securitycenter|safecenter|oplus\.appdeta
 let autoTapOn = true; // tắt bằng autoTapOn=false nếu cần
 function startAutoTap() {
   if (!autoTapOn) return () => {};
-  let stop = false, taps = 0, dbgDone = false; const t0 = Date.now();
+  let stop = false, taps = 0, dbgDone = false, polls = 0; const t0 = Date.now();
+  const DUMP = 'uiautomator dump --compressed /data/local/tmp/cmn_ui.xml >/dev/null 2>&1; cat /data/local/tmp/cmn_ui.xml';
+  // Đọc màn hình (uiautomator) rất nặng, tranh CPU với việc cài → chỉ đọc khi bảng cài/khóa màn hình đang ở trên cùng,
+  // thỉnh thoảng (mỗi ~1,5 giây) vẫn đọc hẳn một lần phòng máy lạ.
+  const GATE = 'packageinstaller|securitycenter|safecenter|appdetail|permissioncontroller|systemui|NotificationShade|Keyguard|StatusBar|=null|verif|captcha';
   (async () => {
-    await sleep(300);
+    await sleep(200);
     while (!stop) {
       try {
+        const force = ++polls % 6 === 0;
         // máy vivo trả chữ tiếng Việt dạng dấu rời (NFD) → chuẩn hóa để so khớp được với "Tiếp tục cài đặt"
-        const xml = (await sh('uiautomator dump --compressed /data/local/tmp/cmn_ui.xml >/dev/null 2>&1; cat /data/local/tmp/cmn_ui.xml')).normalize('NFC');
+        const xml = (await sh(force ? DUMP : `dumpsys window | grep -m1 'mCurrentFocus' | grep -qiE '${GATE}' && { ${DUMP}; } || echo SKIPFOCUS`)).normalize('NFC');
         if (stop) break;
+        if (/^SKIPFOCUS/.test(xml.trim())) { await sleep(250); continue; }
         const i0 = xml.indexOf('<?xml');
         if (i0 >= 0 && !/text="[^"]/.test(xml) && /package="com\.android\.systemui"/.test(xml)) { await sh('cmd power wakeup 2>/dev/null; wm dismiss-keyguard'); await sleep(600); continue; } // màn hình tắt/khóa: đánh thức
         if (i0 < 0 && !S.warnDump) { S.warnDump = true; log('Không đọc được màn hình điện thoại để tự bấm (' + (xml.split('\n').pop() || 'không phản hồi').slice(0, 120) + '). Tạm thời bấm tay.', 'w'); }
@@ -1598,19 +1608,27 @@ function startAutoTap() {
   return () => { stop = true; return taps; };
 }
 
-async function installItem(f, onPhase) {
-  if (S.copyMode) return copyItem(f);
+// Chuẩn bị 1 app: giải nén + chép file sang điện thoại. Chạy song song với lúc app trước đang cài.
+let prepSeq = 0;
+async function prepItem(f, onPhase) {
+  let parts;
+  if (f.ext === 'apk') parts = [{ name: 'base.apk', blob: f.file }];
+  else { onPhase && onPhase('Đang giải nén…'); parts = await expandBundle(f); }
+  await sh(`mkdir -p ${TMP}`);
+  const paths = [], tag = `${Date.now()}_${++prepSeq}`;
+  for (let i = 0; i < parts.length; i++) {
+    onPhase && onPhase(`Chép ${i + 1}/${parts.length}…`);
+    const p = `${TMP}/${tag}_${i}.apk`;
+    await push(parts[i].blob, p); paths.push({ p, size: parts[i].blob.size, name: `${i}_${parts[i].name.replace(/[^\w.]/g, '_')}` });
+  }
+  return paths;
+}
+async function installItem(f, onPhase, prepP) {
+  if (S.copyMode) { if (prepP) prepP.then(r => r.paths && sh(`rm -f ${r.paths.map(x => `"${x.p}"`).join(' ')}`)).catch(() => {}); return copyItem(f); }
+  let paths = [];
   try {
-    let parts;
-    if (f.ext === 'apk') parts = [{ name: 'base.apk', blob: f.file }];
-    else { onPhase && onPhase('Đang giải nén…'); parts = await expandBundle(f); }
-    await sh(`mkdir -p ${TMP}`);
-    const paths = [];
-    for (let i = 0; i < parts.length; i++) {
-      onPhase && onPhase(`Chép ${i + 1}/${parts.length}…`);
-      const p = `${TMP}/${Date.now()}_${i}.apk`;
-      await push(parts[i].blob, p); paths.push({ p, size: parts[i].blob.size, name: `${i}_${parts[i].name.replace(/[^\w.]/g, '_')}` });
-    }
+    if (prepP) { const r = await prepP; if (r.err) throw r.err; paths = r.paths; }
+    else paths = await prepItem(f, onPhase);
     onPhase && onPhase('Đang cài…');
     log(`Đang cài ${labelOf(f)}… (bảng hỏi trên điện thoại sẽ được tự bấm; không tự bấm được thì bấm tay Cho phép / Cài đặt)`);
     const before = f.pkg ? null : await listPkgs();
@@ -1640,8 +1658,8 @@ async function installItem(f, onPhase) {
     log('Đã cài ' + labelOf(f));
     return { ok: true };
   } catch (e) {
+    if (paths.length) try { await sh(`rm -f ${paths.map(x => `"${x.p}"`).join(' ')}`); } catch {}
     if (/USER_RESTRICTED/i.test((e.raw || '') + e.message)) {
-      try { await sh(`rm -rf ${TMP}`); } catch {}
       if (!f._retried) {
         f._retried = true;
         log('Điện thoại từ chối cài ' + labelOf(f) + '. Nhìn điện thoại: nếu có bảng hỏi thì bấm Install / Allow / 继续安装. Thử lại…', 'w');
@@ -1744,12 +1762,23 @@ async function installAll(onProgress) {
   const inst = await listPkgs();
   const todo = S.files.filter(f => !f.role);
   let ok = 0, fail = 0, had = 0, copied = 0;
+  const t0 = Date.now();
+  const need = f => !(f.pkg && inst.has(f.pkg));
+  // Chép trước app kế tiếp trong lúc app hiện tại đang cài (2 việc chạy cùng lúc → nhanh hơn nhiều)
+  const prefetch = j => {
+    if (S.copyMode) return;
+    for (; j < todo.length; j++) if (need(todo[j])) break;
+    const g = todo[j]; if (!g || g._prep) return;
+    g._prep = prepItem(g, ph => { g.status = 'Chuẩn bị: ' + ph; renderFiles(); }).then(paths => ({ paths }), err => ({ err }));
+  };
   for (let i = 0; i < todo.length; i++) {
     const f = todo[i];
     onProgress && onProgress(i / todo.length, labelOf(f));
-    if (f.pkg && inst.has(f.pkg)) { f.status = 'Đã có'; had++; renderFiles(); log(`${labelOf(f)}: máy đã có, bỏ qua.`); continue; }
+    if (!need(f)) { f.status = 'Đã có'; had++; renderFiles(); log(`${labelOf(f)}: máy đã có, bỏ qua.`); continue; }
+    prefetch(i);
+    const pp = f._prep; f._prep = null;
     f.status = 'Đang cài…'; renderFiles();
-    const r = await installItem(f, ph => { f.status = ph; renderFiles(); });
+    const r = await installItem(f, ph => { f.status = ph; renderFiles(); }, pp && pp.then(r => { prefetch(i + 1); return r; }));
     f.status = r.ok ? 'Đã cài' : r.copied ? 'Đã chép' : 'Lỗi'; f.err = r.ok ? '' : (r.err || ''); renderFiles();
     r.ok ? ok++ : r.copied ? copied++ : fail++;
   }
@@ -1764,6 +1793,8 @@ async function installAll(onProgress) {
       if (r.ok) { ok++; fail--; }
     }
   }
+  todo.forEach(f => { f._prep = null; });
+  log(`Cài xong ${ok}/${todo.length - had} app trong ${Math.round((Date.now() - t0) / 1000)} giây.`);
   return { ok, fail, had, copied, total: todo.length };
 }
 
