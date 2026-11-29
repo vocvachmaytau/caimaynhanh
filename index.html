@@ -963,14 +963,65 @@ async function webApi(path, opts = {}) {
   return { error: 'không hỗ trợ: ' + p };
 }
 // Chọn file APK: máy tính chọn cả thư mục (nhớ cho lần sau); điện thoại Android chọn nhiều file một lượt
+// Đọc file .zip lớn (bộ APK tải từ Drive) mà KHÔNG nạp cả file vào bộ nhớ: chỉ đọc mục lục,
+// mỗi app được giải nén riêng lúc sắp cài (dùng cho điện thoại làm máy chủ, không giải nén tay được).
+async function zipApkEntries(zf) {
+  const rd = async (o, n) => new DataView(await zf.slice(o, o + n).arrayBuffer());
+  const tailN = Math.min(zf.size, 65557), tail = await rd(zf.size - tailN, tailN);
+  let e = -1; for (let i = tailN - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('File zip hỏng hoặc chưa tải xong: ' + zf.name);
+  let cnt = tail.getUint16(e + 10, true), cdSize = tail.getUint32(e + 12, true), cdOff = tail.getUint32(e + 16, true);
+  if (cdOff === 0xFFFFFFFF || cnt === 0xFFFF) { // ZIP64
+    const loc = e - 20; if (loc < 0 || tail.getUint32(loc, true) !== 0x07064b50) throw new Error('Zip64 không đọc được');
+    const z = await rd(Number(tail.getBigUint64(loc + 8, true)), 56);
+    cnt = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+  }
+  const cd = await rd(cdOff, cdSize), td = new TextDecoder(), out = [];
+  for (let p = 0, k = 0; k < cnt && cd.getUint32(p, true) === 0x02014b50; k++) {
+    const method = cd.getUint16(p + 10, true), nl = cd.getUint16(p + 28, true), xl = cd.getUint16(p + 30, true), cl = cd.getUint16(p + 32, true);
+    let comp = cd.getUint32(p + 20, true), size = cd.getUint32(p + 24, true), off = cd.getUint32(p + 42, true);
+    const name = td.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl));
+    for (let x = p + 46 + nl; x < p + 46 + nl + xl;) { // thông tin ZIP64 cho file > 4GB
+      const id = cd.getUint16(x, true), ln = cd.getUint16(x + 2, true);
+      if (id === 1) { let q = x + 4; if (size === 0xFFFFFFFF) { size = Number(cd.getBigUint64(q, true)); q += 8; } if (comp === 0xFFFFFFFF) { comp = Number(cd.getBigUint64(q, true)); q += 8; } if (off === 0xFFFFFFFF) off = Number(cd.getBigUint64(q, true)); }
+      x += 4 + ln;
+    }
+    p += 46 + nl + xl + cl;
+    const base = name.split('/').pop();
+    if (!/\.(apk|apkm|xapk|apks)$/i.test(base) || /^__MACOSX|\/\._/.test(name) || (method !== 0 && method !== 8)) continue;
+    out.push({ base, size, lazy: async () => {
+      const lh = await rd(off, 30), start = off + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+      const raw = zf.slice(start, start + comp);
+      if (method === 0) return raw;
+      return await new Response(raw.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    } });
+  }
+  return out;
+}
+async function realBlob(f) {
+  if (f.lazy) { const fn = f.lazy; f.lazy = null; try { f.file = await fn(); } catch (e) { f.lazy = fn; throw new Error('Không giải nén được ' + f.name + ' từ file zip: ' + (e.message || e)); } }
+  return f.file;
+}
 async function webPickApks(force) {
   if (window.showDirectoryPicker) return (S.files.length && !force) ? true : (force && S.files.length ? await pickFolder() : await reuseFolder());
+  if (S.files.length && !force) return true; // đã chọn rồi thì không hỏi lại
   return await new Promise(res => {
     const inp = document.createElement('input');
-    inp.type = 'file'; inp.multiple = true; inp.accept = '.apk,.apkm,.xapk,.apks,application/vnd.android.package-archive,application/octet-stream';
-    inp.onchange = () => {
-      S.files = [...inp.files].filter(f => /\.(apk|apkm|xapk|apks)$/i.test(f.name)).map(file => { const pkg = pkgFromName(file.name); return { file, name: file.name, ext: file.name.split('.').pop().toLowerCase(), pkg, role: roleOf(pkg, file.name), status: '' }; });
-      S.folder = { name: 'File đã chọn' }; folderReady('File đã chọn'); res(S.files.length > 0);
+    inp.type = 'file'; inp.multiple = true; // không lọc loại file: một số máy (Honor…) lọc sai làm không chọn được
+    inp.addEventListener('cancel', () => res(false));
+    inp.onchange = async () => {
+      const items = [];
+      const add = (file, name, lazy) => { const pkg = pkgFromName(name); items.push({ file, lazy, name, ext: name.split('.').pop().toLowerCase(), pkg, role: roleOf(pkg, name), status: '' }); };
+      for (const file of inp.files) {
+        if (/\.(apk|apkm|xapk|apks)$/i.test(file.name)) add(file, file.name);
+        else if (/\.zip$/i.test(file.name)) {
+          try { log(`Đang đọc file ${file.name}…`); const ents = await zipApkEntries(file); ents.forEach(e => add({ size: e.size }, e.base, e.lazy)); log(`Trong ${file.name} có ${ents.length} app.`); }
+          catch (e) { log(e.message || String(e), 'e'); }
+        }
+      }
+      if (!items.length) { log('Không thấy file app nào (.apk / .apkm / .xapk / .zip) trong những file vừa chọn.', 'e'); return res(false); }
+      S.files = items;
+      S.folder = { name: 'File đã chọn' }; folderReady(`${items.length} app đã chọn`); res(true);
     };
     inp.click();
   });
@@ -1480,7 +1531,7 @@ const ABI_RE = /(?:^|[._\-/])(arm64_v8a|armeabi_v7a|armeabi|x86_64|x86|mips64|mi
 function abiOf(name) { const m = name.toLowerCase().replace(/-/g, '_').replace(/\.apk$/, '').match(ABI_RE); return m ? m[1] : null; }
 async function expandBundle(f) {
   const { unzip } = await libs();
-  const buf = new Uint8Array(await f.file.arrayBuffer());
+  const buf = new Uint8Array(await (await realBlob(f)).arrayBuffer());
   let hasObb = false;
   const ents = await new Promise((res, rej) => unzip(buf, { filter: e => { if (/\.obb$/i.test(e.name)) hasObb = true; return /\.(apk|json)$/i.test(e.name) && !/^__MACOSX/.test(e.name); } }, (e, d) => e ? rej(e) : res(d)));
   // tên gói
@@ -1612,7 +1663,7 @@ function startAutoTap() {
 let prepSeq = 0;
 async function prepItem(f, onPhase) {
   let parts;
-  if (f.ext === 'apk') parts = [{ name: 'base.apk', blob: f.file }];
+  if (f.ext === 'apk') { if (f.lazy) onPhase && onPhase('Đang giải nén…'); parts = [{ name: 'base.apk', blob: await realBlob(f) }]; }
   else { onPhase && onPhase('Đang giải nén…'); parts = await expandBundle(f); }
   await sh(`mkdir -p ${TMP}`);
   const paths = [], tag = `${Date.now()}_${++prepSeq}`;
@@ -1690,7 +1741,7 @@ async function copyItem(f) {
     const fname = `${String(no).padStart(2, '0')} ${safe}.${f.ext}`;
     await sh(`mkdir -p ${COPY_DIR}`);
     log(`Chép ${labelOf(f)} sang điện thoại (Download/CaiMay/${fname})…`);
-    await push(f.file, `${COPY_DIR}/${fname}`);
+    await push(await realBlob(f), `${COPY_DIR}/${fname}`);
     S.copied.push({ src: f, fname, no, bundle: f.ext !== 'apk' });
     S.copied.sort((a, b) => a.no - b.no);
     renderCopyBox();
@@ -1794,7 +1845,7 @@ async function installAll(onProgress) {
     }
   }
   todo.forEach(f => { f._prep = null; });
-  log(`Cài xong ${ok}/${todo.length - had} app trong ${Math.round((Date.now() - t0) / 1000)} giây.`);
+  log(`Riêng phần cài app (bước 5): xong ${ok}/${todo.length - had} app trong ${Math.round((Date.now() - t0) / 1000)} giây.`);
   return { ok, fail, had, copied, total: todo.length };
 }
 
@@ -2184,7 +2235,12 @@ async function runAuto() {
   busy = true; $$('main .btn').forEach(b => b.disabled = true);
   const t0 = Date.now();
   autoRes = []; $('doneBox').style.display = 'none'; $('startBtn').textContent = 'ĐANG CÀI… ĐỪNG RÚT CÁP';
-  const set = (i, s, label, detail) => { autoRes[i] = { s, label, detail }; paintAuto(i + 1); bar((i + 1) / AUTO.length); };
+  const fmt = ms => { const x = Math.round(ms / 1000); return x >= 60 ? `${Math.floor(x / 60)}p${String(x % 60).padStart(2, '0')}s` : x + 's'; };
+  let tStep = Date.now(); const times = [];
+  const set = (i, s, label, detail) => {
+    const dt = Date.now() - tStep; tStep = Date.now(); times[i] = dt;
+    log(`⏱ Bước ${i + 1} (${AUTO[i] && (AUTO[i].t || AUTO[i][0] || '') || ''}): ${fmt(dt)}`);
+    autoRes[i] = { s, label, detail: (detail ? detail + ' · ' : '') + fmt(dt) }; paintAuto(i + 1); bar((i + 1) / AUTO.length); };
   try {
     // 1
     paintAuto(0); bar(0);
@@ -2219,6 +2275,7 @@ async function runAuto() {
     set(6, miss.length ? 'fail' : 'ok', miss.length ? `Thiếu ${miss.length}` : 'Đủ', miss.length ? 'Thiếu: ' + miss.slice(0, 5).join(', ') + (miss.length > 5 ? '…' : '') : 'Đủ hết app');
     const s = Math.round((Date.now() - t0) / 1000);
     $('doneTime').textContent = '(' + Math.floor(s / 60) + ' phút ' + (s % 60) + ' giây)';
+    log(`⏱ TỔNG thời gian cài máy: ${Math.floor(s / 60)} phút ${s % 60} giây. Lâu nhất: bước ${times.indexOf(Math.max(...times.filter(Boolean))) + 1}.`);
     if (S.copied.length) {
       log('Đã chép file xong. Cài tay trên điện thoại (Download › CaiMay), rồi bấm nút xanh "Đã cài xong trên điện thoại → làm tiếp".', 'w');
       document.querySelector('.copybox').scrollIntoView({ behavior: 'smooth' });
