@@ -954,13 +954,13 @@ async function webApi(path, opts = {}) {
   if (p === '/api/packs') return opts.method === 'POST' ? { error: 'Bản web dùng bộ xóa cố định, không sửa được.' } : FIXED_PACKS;
   if (p === '/api/packs-delete') return { error: 'Bản web dùng bộ xóa cố định.' };
   if (p === '/api/local-apks') return { dir: '', files: [] };
-  if (p === '/api/open-dir') { await webPickApks(); return { ok: true }; }
+  if (p === '/api/open-dir') { await webPickApks(true); return { ok: true }; }
   if (p === '/api/pull-app') return { error: 'Bản web không lấy app từ máy mẫu được. Dùng bản máy tính (CaiMayNhanh.bat).' };
   return { error: 'không hỗ trợ: ' + p };
 }
 // Chọn file APK: máy tính chọn cả thư mục (nhớ cho lần sau); điện thoại Android chọn nhiều file một lượt
-async function webPickApks() {
-  if (window.showDirectoryPicker) return (S.files.length ? true : await reuseFolder());
+async function webPickApks(force) {
+  if (window.showDirectoryPicker) return (S.files.length && !force) ? true : (force && S.files.length ? await pickFolder() : await reuseFolder());
   return await new Promise(res => {
     const inp = document.createElement('input');
     inp.type = 'file'; inp.multiple = true; inp.accept = '.apk,.apkm,.xapk,.apks,application/vnd.android.package-archive,application/octet-stream';
@@ -2141,6 +2141,11 @@ let autoRunning = false;
 const TAB_ID = Math.random().toString(36).slice(2, 10);
 async function runAuto() {
   if (busy) return;
+  // Bản web: Chrome chỉ cho mở thư mục ngay lúc bấm nút, nên hỏi thư mục APK trước tiên
+  if (WEB && !S.files.length) {
+    try { await webPickApks(); } catch {}
+    if (!S.files.length) log('Chưa chọn thư mục APK nên sẽ bỏ qua bước cài app. Bấm "Chọn thư mục APK" rồi chạy lại.', 'w');
+  }
   autoRunning = true;
   // khóa: báo cho các cửa sổ tool khác biết máy này đang được cài
   const beat = setInterval(() => { if (S.adb) sh(`echo ${TAB_ID} $(date +%s) > /data/local/tmp/cmn_lock`).catch(() => {}); }, 4000);
