@@ -199,6 +199,65 @@ ol.guide li{margin:6px 0}
   nav{max-width:none}
   h2{font-size:30px}
 }
+
+/* ===== ĐIỆN THOẠI: bố cục mới, giữ kiểu pixel ===== */
+#tabbar{display:none}
+body.mob header{padding:8px 12px;gap:8px}
+body.mob .brand h1{font-size:26px}
+body.mob .brand svg{width:28px;height:28px}
+body.mob .status{font-size:17px;padding:4px 10px}
+body.mob .wrap{padding:10px 8px 84px;gap:10px}
+body.mob #nav{display:none}
+body.mob main{gap:12px}
+body.mob .box{padding:14px 12px}
+body.mob h2{font-size:26px}
+body.mob .lead{font-size:18px;margin-bottom:8px}
+body.mob .btn.huge{font-size:30px;padding:18px 10px}
+body.mob .console{display:none}
+body.mob.showlog .console{display:block;position:fixed;left:0;right:0;top:0;bottom:70px;max-height:none;z-index:8;margin:0}
+body.mob.showlog.land .console{left:84px;bottom:0}
+body.mob.shownav #nav{display:flex;position:fixed;left:0;right:0;top:0;bottom:70px;max-width:none;z-index:8;background:var(--bg);overflow:auto;padding:12px 10px;margin:0}
+body.mob.shownav.land #nav{left:84px;bottom:0}
+/* màn Tự động: nút cài lên đầu */
+body.mob section[data-screen=auto]{display:flex;flex-direction:column}
+body.mob section[data-screen=auto]>h2{order:0}
+body.mob section[data-screen=auto]>.lead{display:none}
+body.mob section[data-screen=auto]>.folder{order:1;margin-bottom:10px}
+body.mob #startBtn{order:2}
+body.mob section[data-screen=auto]>label{order:3;font-size:19px!important}
+body.mob #barBox{order:4}
+body.mob #lastLog{order:5;font-size:18px!important}
+body.mob .copybox{order:6}
+body.mob #doneBox{order:7}
+body.mob #autoSteps{order:8;margin-top:12px}
+body.mob #brandPick{order:9;margin-top:16px}
+body.mob #prepBox{order:10}
+body.mob .brands .btn{font-size:20px;padding:8px 4px}
+body.mob .brands .btn small{font-size:15px}
+body.mob .brands{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+/* thanh tab dưới đáy */
+body.mob #tabbar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));position:fixed;left:0;right:0;bottom:0;height:70px;z-index:9;background:var(--ink);box-shadow:0 -4px 0 #000;padding:6px 4px}
+#tabbar button{background:none;border:0;color:#c9bfd6;font-family:inherit;font-size:17px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:44px;cursor:pointer}
+#tabbar button .i{font-size:24px;line-height:1}
+#tabbar button.on{background:var(--green);color:#fff;box-shadow:3px 3px 0 #000}
+/* xoay ngang: thanh tab thành cột trái, màn Tự động chia 2 cột */
+body.mob.land .wrap{padding:8px 8px 8px 92px}
+body.mob.land #tabbar{top:0;right:auto;width:84px;height:auto;grid-template-columns:1fr;grid-auto-rows:minmax(0,1fr);box-shadow:4px 0 0 #000}
+body.mob .step{padding:6px 10px;gap:10px}
+body.mob .step .d{width:30px;height:30px;font-size:20px}
+body.mob .step .tx span{display:none}
+body.mob .step .st{min-width:0;font-size:18px}
+body.mob .folder svg{display:none}
+body.mob .folder{padding:8px 10px;gap:8px}
+body.mob .folder .info{flex:1 1 140px}
+body.mob .folder .info span{font-size:16px}
+body.mob .folder .btn{padding:6px 10px;font-size:18px}
+body.mob.land section[data-screen=auto]{position:relative;padding-right:calc(46% + 12px)}
+body.mob.land section[data-screen=auto]>h2{display:none}
+body.mob.land #autoSteps{position:absolute;right:12px;top:12px;bottom:12px;width:46%;margin:0;overflow:auto;gap:6px}
+body.mob.land #brandPick,body.mob.land #prepBox{margin-right:calc(-46% - 12px)}
+body.mob.land .btn.huge{font-size:26px;padding:14px 8px}
+body.mob.land header{padding:4px 10px 4px 92px}
 </style>
 </head>
 <body>
@@ -434,6 +493,13 @@ ol.guide li{margin:6px 0}
   </main>
 </div>
 
+<nav id="tabbar" aria-label="Thanh điều hướng">
+  <button data-tab="auto" onclick="tab('auto')"><span class="i">▶</span>Cài máy</button>
+  <button data-tab="steps" onclick="tab('steps')"><span class="i">☰</span>Từng bước</button>
+  <button data-tab="restore" onclick="tab('restore')"><span class="i">↺</span>Khôi phục</button>
+  <button data-tab="log" onclick="tab('log')"><span class="i">▤</span>Nhật ký</button>
+</nav>
+
 <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
   <div class="box">
     <h2 id="mTitle" style="font-size:30px">Cần chọn thư mục APK</h2>
@@ -632,7 +698,24 @@ function renderNav(cur) {
   $('nav').innerHTML = SCREENS.map(s => typeof s === 'string' ? `<div class="navh">${s}</div>`
     : s ? `<button class="btn ${s[0] === cur ? 'on' : ''} ${s[0] === 'master' ? 'master' : ''}" onclick="show('${s[0]}')"><span class="n">${s[1]}</span><span class="t"><b>${s[2]}</b><span>${s[3]}</span></span></button>` : '<div class="sep"></div>').join('');
 }
+// Điện thoại: bố cục riêng (thanh tab dưới đáy, xoay ngang thì cột trái)
+const MQ_MOB = matchMedia('(max-width: 820px), (max-height: 500px) and (orientation: landscape)');
+const MQ_LAND = matchMedia('(orientation: landscape) and (max-height: 500px)');
+function applyLayout() { document.body.classList.toggle('mob', MQ_MOB.matches); document.body.classList.toggle('land', MQ_MOB.matches && MQ_LAND.matches); }
+MQ_MOB.addEventListener('change', applyLayout); MQ_LAND.addEventListener('change', applyLayout);
+let curTab = 'auto';
+function paintTabs() { $$('#tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === curTab)); }
+function tab(t) {
+  const b = document.body;
+  b.classList.remove('showlog', 'shownav');
+  if (t === 'log') { if (curTab === 'log') t = 'auto'; else { b.classList.add('showlog'); const c = document.querySelector('.console'); c.scrollTop = 1e9; } }
+  else if (t === 'steps') { if (curTab === 'steps') t = 'auto'; else b.classList.add('shownav'); }
+  if (t === 'auto' || t === 'restore') show(t);
+  curTab = t; paintTabs();
+}
 function show(id) {
+  document.body.classList.remove('showlog', 'shownav');
+  curTab = id === 'auto' ? 'auto' : id === 'restore' ? 'restore' : 'steps'; paintTabs();
   $$('.screen').forEach(el => el.hidden = el.dataset.screen !== id);
   renderNav(id);
   if (id === 'restore' && S.adb && !busy) guard(renderRestore);
@@ -2054,7 +2137,7 @@ setInterval(() => { plugWatch().catch(() => {}); }, 2500);
 
 /* ------------------------- NÚT BẤM ------------------------- */
 Object.assign(window, {
-  show, clearLog, setAutoPlug, pickFolder: () => guard(pickFolder), reuseFolder: () => guard(reuseFolder), runAuto, resetAuto, setAll,
+  show, clearLog, setAutoPlug, tab, pickFolder: () => guard(pickFolder), reuseFolder: () => guard(reuseFolder), runAuto, resetAuto, setAll,
   connect: () => guard(connect),
   scanBloat: () => guard(scanBloat), fixNotify: () => guard(fixNotify),
   scanPackApps: () => guard(scanPackApps), savePack: () => guard(savePack), deletePack: i => guard(() => deletePack(i)),
@@ -2084,6 +2167,7 @@ Object.defineProperty(window, 'packRows', { get: () => packRows });
 Object.defineProperty(window, 'masterRows', { get: () => masterRows });
 
 /* ------------------------- KHỞI ĐỘNG ------------------------- */
+applyLayout(); paintTabs();
 renderNav('auto'); renderBrand(); paintAuto(-1); renderSteps('kbSteps', KB, -1); renderBloat(); renderGms(); renderFiles();
 if (location.protocol === 'file:') {
   $('noSupport').hidden = false;
@@ -2100,6 +2184,7 @@ loadPacks();
 if (WEB) {
   log('Bản web: cắm điện thoại, bấm "Bắt đầu cài máy" rồi chọn điện thoại trong bảng của Chrome. Lần đầu bấm "Mở thư mục" để chọn thư mục APK.');
   $$('[onclick="openApkDir()"]').forEach(b => b.textContent = window.showDirectoryPicker ? 'Chọn thư mục APK' : 'Chọn file APK');
+  $$('[onclick="useLocalApks()"]').forEach(b => b.hidden = true);
   $$('.fname').forEach(e => e.textContent = 'Chưa chọn thư mục APK');
   IDB.get('dir').then(h => { if (h) { savedDir = h; $$('.fsub').forEach(e => e.textContent = 'Đã nhớ thư mục "' + h.name + '" — bấm nút để dùng lại.'); } });
   tango().then(() => log('Đã sẵn sàng nối điện thoại qua cáp (WebUSB).')).catch(e => log('Không tải được thư viện nối điện thoại: ' + friendly(e) + '. Máy tính cần có mạng.', 'e'));
